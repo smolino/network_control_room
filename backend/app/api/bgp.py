@@ -1,7 +1,7 @@
 import logging
 
 from fastapi import APIRouter, Depends
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.bgp_topology import build_established_adjacency, shortest_reroute_path
 from app.bundles import ensure_bundles_for_peering
@@ -41,17 +41,17 @@ def _to_bundle_out(bundle: InterfaceBundle | None) -> InterfaceBundleOut | None:
     )
 
 
-def _to_peering_out(db: Session, peering: BgpPeering, adjacency: dict[int, list[int]]) -> BgpPeeringOut:
+def _to_peering_out(
+    peering: BgpPeering,
+    adjacency: dict[int, list[int]],
+    open_l1_incident: tuple[int, int | None] | None,
+    bundles: dict[tuple[int, int], InterfaceBundle],
+) -> BgpPeeringOut:
     reroute_path = None
     if peering.status == BgpSessionStatus.DOWN:
         reroute_path = shortest_reroute_path(adjacency, peering.router_a_id, peering.router_b_id)
     out = BgpPeeringOut.model_validate(peering)
     out.reroute_path = reroute_path
-    open_l1_incident = (
-        db.query(Incident.id, Incident.fault_segment_index)
-        .filter(Incident.peering_id == peering.id, Incident.layer == AlarmLayer.L1, Incident.status == IncidentStatus.OPEN)
-        .first()
-    )
     out.open_l1_incident_id = open_l1_incident[0] if open_l1_incident else None
     # The open alarm's own segment wins over fiber_faults' in-memory state:
     # it survives a backend restart and also covers real (non-simulated)
@@ -61,14 +61,8 @@ def _to_peering_out(db: Session, peering: BgpPeering, adjacency: dict[int, list[
     else:
         out.active_fault_segment = active_faults.get(peering.id)
 
-    bundle_a = db.query(InterfaceBundle).filter(
-        InterfaceBundle.peering_id == peering.id, InterfaceBundle.router_id == peering.router_a_id
-    ).first()
-    bundle_b = db.query(InterfaceBundle).filter(
-        InterfaceBundle.peering_id == peering.id, InterfaceBundle.router_id == peering.router_b_id
-    ).first()
-    out.bundle_a = _to_bundle_out(bundle_a)
-    out.bundle_b = _to_bundle_out(bundle_b)
+    out.bundle_a = _to_bundle_out(bundles.get((peering.id, peering.router_a_id)))
+    out.bundle_b = _to_bundle_out(bundles.get((peering.id, peering.router_b_id)))
     return out
 
 
@@ -76,7 +70,19 @@ def _to_peering_out(db: Session, peering: BgpPeering, adjacency: dict[int, list[
 def list_peerings(db: Session = Depends(get_db)):
     peerings = db.query(BgpPeering).all()
     adjacency = build_established_adjacency(db)
-    return [_to_peering_out(db, p, adjacency) for p in peerings]
+    # Loaded for all peerings at once: three queries per peering made this
+    # take most of a minute on a large fleet. setdefault keeps the oldest row.
+    l1_incidents: dict[int, tuple[int, int | None]] = {}
+    for incident_id, peering_id, segment in (
+        db.query(Incident.id, Incident.peering_id, Incident.fault_segment_index)
+        .filter(Incident.peering_id.isnot(None), Incident.layer == AlarmLayer.L1, Incident.status == IncidentStatus.OPEN)
+        .order_by(Incident.id)
+    ):
+        l1_incidents.setdefault(peering_id, (incident_id, segment))
+    bundles: dict[tuple[int, int], InterfaceBundle] = {}
+    for bundle in db.query(InterfaceBundle).options(selectinload(InterfaceBundle.members)).order_by(InterfaceBundle.id):
+        bundles.setdefault((bundle.peering_id, bundle.router_id), bundle)
+    return [_to_peering_out(p, adjacency, l1_incidents.get(p.id), bundles) for p in peerings]
 
 
 @router.post("/seed", response_model=list[BgpPeeringOut], dependencies=[Depends(require_admin)])

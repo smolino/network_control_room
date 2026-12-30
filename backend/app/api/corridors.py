@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 from app import rca, topology_graph
 from app.auth import require_admin
-from app.corridors import CorridorSpecError, build_plan, corridor_out, delete_corridor, export_spec, import_corridor
+from app.corridors import CorridorSpecError, build_plan, corridor_out, delete_corridor, export_spec, import_corridor, list_corridors_out
 from app.db import get_db
 from app.models import Corridor, FiberSpan, Incident, IncidentStatus, Router
 from app.schemas import CarriedOut, CorridorImportOut, CorridorOut, CorridorSpec, DiagnosisOut
@@ -33,7 +33,7 @@ def _get(db: Session, corridor_id: int) -> Corridor:
 
 @router.get("", response_model=list[CorridorOut])
 def list_corridors(db: Session = Depends(get_db)):
-    return [corridor_out(db, c) for c in db.query(Corridor).order_by(Corridor.id)]
+    return list_corridors_out(db)
 
 
 @router.get("/{corridor_id}", response_model=CorridorOut)

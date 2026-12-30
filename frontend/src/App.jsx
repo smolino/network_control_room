@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import {
   connectEvents,
   fetchBgpPeerings,
@@ -192,7 +192,7 @@ export default function App() {
     setTeams(await fetchTeams());
   }, []);
 
-  const reloadAll = useCallback(async () => {
+  const loadEverything = useCallback(async () => {
     const [r, i, ci, q, s, p, c] = await Promise.all([
       fetchRouters(),
       fetchIncidents({ limit: 200, routerType: "primary" }),
@@ -211,6 +211,23 @@ export default function App() {
     setCorridors(c);
     await reloadTeams();
   }, [reloadTeams]);
+
+  // Never two full reloads at once: a caller arriving mid-reload shares one
+  // follow-up run (it needs data newer than the run in progress).
+  const reloadRef = useRef({ running: null, next: null });
+  const reloadAll = useCallback(() => {
+    const state = reloadRef.current;
+    const start = () => {
+      state.next = null;
+      state.running = loadEverything().finally(() => {
+        state.running = null;
+      });
+      return state.running;
+    };
+    if (!state.running) return start();
+    state.next ??= state.running.catch(() => {}).then(start);
+    return state.next;
+  }, [loadEverything]);
 
   // After "Delete entire fleet": drop anything pointing at routers or
   // incidents that no longer exist, then reload the (now empty) fleet.
@@ -231,6 +248,7 @@ export default function App() {
     // message during a reconnect) would stay stuck with stale/empty data
     // forever without this.
     const resyncTimer = setInterval(() => {
+      if (reloadRef.current.running) return;
       reloadAll().catch(console.error);
     }, 10000);
     return () => clearInterval(resyncTimer);
