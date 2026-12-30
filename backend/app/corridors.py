@@ -28,7 +28,7 @@ import math
 from dataclasses import dataclass, field
 
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.bundles import ensure_bundles_for_peering, sync_bundle_members
 from app.models import (
@@ -646,7 +646,56 @@ def corridor_route(db: Session, corridor: Corridor) -> list[RoutePointOut]:
     return route
 
 
-def corridor_out(db: Session, corridor: Corridor, detail: bool = False) -> CorridorOut:
+def list_corridors_out(db: Session) -> list[CorridorOut]:
+    """Every corridor, with everything corridor_out() reads loaded in a
+    fixed number of queries - lazily it took dozens per corridor, which made
+    the map's GET /api/corridors take most of a minute on a large fleet."""
+    corridors = (
+        db.query(Corridor)
+        .options(
+            selectinload(Corridor.site_a),
+            selectinload(Corridor.site_z),
+            selectinload(Corridor.spans).options(
+                selectinload(FiberSpan.from_device).selectinload(Router.site),
+                selectinload(FiberSpan.to_device).selectinload(Router.site),
+            ),
+            selectinload(Corridor.circuits).options(
+                *(
+                    selectinload(port).selectinload(Port.device)
+                    for port in (
+                        ClientCircuit.a_router_port, ClientCircuit.a_client_port,
+                        ClientCircuit.z_client_port, ClientCircuit.z_router_port,
+                    )
+                )
+            ),
+        )
+        .order_by(Corridor.id)
+        .all()
+    )
+    peering_ids: dict[int, list[int]] = {}
+    for pid, cid in (
+        db.query(BgpPeering.id, BgpPeering.corridor_id).filter(BgpPeering.corridor_id.isnot(None)).order_by(BgpPeering.id)
+    ):
+        peering_ids.setdefault(cid, []).append(pid)
+    roots: dict[int, list[Incident]] = {}
+    for incident in (
+        db.query(Incident)
+        .filter(Incident.corridor_id.isnot(None), Incident.status == IncidentStatus.OPEN)
+        .order_by(Incident.id)
+    ):
+        roots.setdefault(incident.corridor_id, []).append(incident)
+    return [corridor_out(db, c, peering_ids=peering_ids.get(c.id, []), roots=roots.get(c.id, [])) for c in corridors]
+
+
+def corridor_out(
+    db: Session,
+    corridor: Corridor,
+    detail: bool = False,
+    peering_ids: list[int] | None = None,
+    roots: list[Incident] | None = None,
+) -> CorridorOut:
+    """`peering_ids` and `roots` (open root-cause incidents) are looked up
+    here unless the caller already has them - see list_corridors_out."""
     km = 0.0
     spans = []
     for s in corridor.spans:
@@ -658,7 +707,8 @@ def corridor_out(db: Session, corridor: Corridor, detail: bool = False) -> Corri
             )
         )
         km += s.length_km or 0
-    peering_ids = [pid for (pid,) in db.query(BgpPeering.id).filter(BgpPeering.corridor_id == corridor.id).order_by(BgpPeering.id)]
+    if peering_ids is None:
+        peering_ids = [pid for (pid,) in db.query(BgpPeering.id).filter(BgpPeering.corridor_id == corridor.id).order_by(BgpPeering.id)]
     out = CorridorOut(
         id=corridor.id,
         name=corridor.name,
@@ -671,12 +721,13 @@ def corridor_out(db: Session, corridor: Corridor, detail: bool = False) -> Corri
         spans=spans,
         peering_ids=peering_ids,
     )
-    roots = (
-        db.query(Incident)
-        .filter(Incident.corridor_id == corridor.id, Incident.status == IncidentStatus.OPEN)
-        .order_by(Incident.id)
-        .all()
-    )
+    if roots is None:
+        roots = (
+            db.query(Incident)
+            .filter(Incident.corridor_id == corridor.id, Incident.status == IncidentStatus.OPEN)
+            .order_by(Incident.id)
+            .all()
+        )
     if roots:
         from app.rca import root_scopes
 
